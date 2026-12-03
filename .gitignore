@@ -1,0 +1,43 @@
+# Python environments & bytecode caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+
+# Locally downloaded large datasets & generated YOLO training splits (ChessReD2K ~2.4 GB)
+data/images/
+data/annotations.json
+data/yolo_chessred/
+data/yolo_corners_pose/
+data/*.zip
+data/*.tar
+data/*.tar.gz
+data/*.tgz
+
+# Auto-downloaded Ultralytics base weights & local training run artifacts
+yolov8*.pt
+yolo11*.pt
+runs/
+*.onnx
+*.engine
+
+# Keep custom-trained deployment weights & sample test video tracked
+!models/.gitkeep
+!models/best.pt
+!models/corners_best.pt
+!samples/videoplayback2.mp4
+
+# Ephemeral runtime outputs & user-local calibration state
+calibration_points.json
+screenshots/
+*.log
