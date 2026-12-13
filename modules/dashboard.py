@@ -40,6 +40,28 @@ class DashboardUI:
         self.height = config.DASHBOARD_HEIGHT
         self.board_size = config.BOARD_UI_SIZE
         self.sq_size = config.BOARD_UI_SQUARE
+        self._piece_icons = self._load_piece_icons()
+
+    def _load_piece_icons(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        icons: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        size = self.sq_size * 4 // 5
+        for symbol in "PNBRQKpnbrqk":
+            color = "l" if symbol.isupper() else "d"
+            path = config.BASE_DIR / "icons" / f"Chess_{symbol.lower()}{color}t45.png"
+            if not path.is_file():
+                continue
+            image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+            if image is None or image.ndim != 3 or image.shape[2] != 4:
+                continue
+
+            # Premultiply before resizing so transparent edges blend cleanly.
+            icon = image.astype(np.float32)
+            icon[:, :, 3:] /= 255.0
+            icon[:, :, :3] *= icon[:, :, 3:]
+            icon = cv2.resize(icon, (size, size), interpolation=cv2.INTER_AREA)
+            icons[symbol] = (icon[:, :, :3], 1.0 - icon[:, :, 3:])
+
+        return icons
 
     def _draw_raw_panel(
         self,
@@ -186,6 +208,19 @@ class DashboardUI:
         cy = row * self.sq_size + self.sq_size // 2
         return cx, cy
 
+    def _draw_piece(self, canvas: np.ndarray, cx: int, cy: int, symbol: str) -> None:
+        icon = self._piece_icons.get(symbol)
+        if icon is None:
+            self._draw_piece_badge(canvas, cx, cy, symbol)
+            return
+
+        foreground, background_weight = icon
+        height, width = foreground.shape[:2]
+        x = cx - width // 2
+        y = cy - height // 2
+        square_region = canvas[y:y + height, x:x + width]
+        square_region[:] = np.rint(foreground + square_region * background_weight)
+
     def _draw_piece_badge(
         self, canvas: np.ndarray, cx: int, cy: int, symbol: str
     ) -> None:
@@ -252,7 +287,7 @@ class DashboardUI:
 
         for sq, piece in board.piece_map().items():
             cx, cy = self._square_center_px(sq)
-            self._draw_piece_badge(board_img, cx, cy, piece.symbol())
+            self._draw_piece(board_img, cx, cy, piece.symbol())
 
         # Draw Stockfish Best Move Arrow
         if best_move_uci and len(best_move_uci) >= 4:
