@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import textwrap
-import time
 from typing import Any, Optional
 
 import chess
@@ -15,21 +14,49 @@ from modules.homography import BoardHomography
 
 
 # Colors in BGR
-_LIGHT_SQ_BGR = (181, 217, 240)   # #F0D9B5
-_DARK_SQ_BGR = (99, 136, 181)     # #B58863
-_HIGHLIGHT_LAST_BGR = (120, 210, 195)
-_ANOMALY_CRIMSON_BGR = (0, 0, 220)
-_ARROW_GREEN_BGR = (60, 255, 60)
+_BACKGROUND = (32, 26, 21)
+_PANEL = (45, 37, 30)
+_PANEL_BORDER = (67, 56, 46)
+_VIEW_BACKGROUND = (28, 23, 18)
+_TEXT = (240, 242, 238)
+_MUTED_TEXT = (192, 181, 168)
+_ACCENT = (180, 218, 139)
+_WARNING = (125, 197, 241)
+_ALERT = (151, 154, 250)
+_LIGHT_SQ_BGR = (209, 226, 229)
+_DARK_SQ_BGR = (148, 170, 132)
+_HIGHLIGHT_LAST_BGR = (102, 191, 236)
+_ARROW_BGR = (66, 113, 28)
 
 _STATUS_COLORS = {
-    "VALID / READY": (60, 200, 90),
-    "MOVE ACCEPTED": (40, 235, 160),
-    "BOARD RESYNCED": (235, 190, 40),
-    "STABILIZING": (0, 210, 230),
-    "MOVING / HAND OCCLUSION": (0, 155, 255),
-    "PHYSICAL ANOMALY": (0, 60, 240),
-    "ILLEGAL MOVE DETECTED": (0, 0, 235),
+    "VALID / READY": _ACCENT,
+    "MOVE ACCEPTED": _ACCENT,
+    "BOARD RESYNCED": (238, 207, 144),
+    "STABILIZING": _WARNING,
+    "MOVING / HAND OCCLUSION": _WARNING,
+    "PHYSICAL ANOMALY": _ALERT,
+    "ILLEGAL MOVE DETECTED": _ALERT,
 }
+
+
+def _text(
+    canvas: np.ndarray, value: str, x: int, y: int, scale: float = 0.46,
+    color: tuple[int, int, int] = _TEXT, *, bold: bool = False,
+) -> None:
+    font = cv2.FONT_HERSHEY_DUPLEX if bold else cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(canvas, value, (x, y), font, scale, color, 1, cv2.LINE_AA)
+
+
+def _card(canvas: np.ndarray, x: int, y: int, width: int, height: int) -> None:
+    """Draw a rounded panel with a subtle top edge."""
+    radius = 10
+    right, bottom = x + width - 1, y + height - 1
+    cv2.rectangle(canvas, (x + radius, y), (right - radius, bottom), _PANEL, -1)
+    cv2.rectangle(canvas, (x, y + radius), (right, bottom - radius), _PANEL, -1)
+    for cx in (x + radius, right - radius):
+        for cy in (y + radius, bottom - radius):
+            cv2.circle(canvas, (cx, cy), radius, _PANEL, -1, cv2.LINE_AA)
+    cv2.line(canvas, (x + radius, y), (right - radius, y), _PANEL_BORDER, 1)
 
 
 class DashboardUI:
@@ -68,13 +95,15 @@ class DashboardUI:
         raw_frame: np.ndarray,
         homography: BoardHomography,
         detections: list[dict[str, Any]],
+        width: int,
+        height: int,
     ) -> np.ndarray:
-        """Top-Left (640x360): Raw webcam feed with corner polygon, grid, boxes, and base dots."""
-        panel_w, panel_h = 640, 360
+        """Fit the camera image into its panel with matching detection coordinates."""
         raw_h, raw_w = raw_frame.shape[:2]
-        sx = panel_w / float(raw_w)
-        sy = panel_h / float(raw_h)
-        panel = cv2.resize(raw_frame, (panel_w, panel_h), interpolation=cv2.INTER_AREA)
+        scale = min(width / raw_w, height / raw_h)
+        frame_w, frame_h = max(1, round(raw_w * scale)), max(1, round(raw_h * scale))
+        sx, sy = frame_w / raw_w, frame_h / raw_h
+        panel = cv2.resize(raw_frame, (frame_w, frame_h), interpolation=cv2.INTER_AREA)
 
         # Draw projected 8x8 grid lines and outer green border onto raw view
         if homography.H_inv is not None:
@@ -88,8 +117,9 @@ class DashboardUI:
                     panel,
                     (int(p1[0] * sx), int(p1[1] * sy)),
                     (int(p2[0] * sx), int(p2[1] * sy)),
-                    (40, 160, 40),
+                    (111, 150, 88),
                     1,
+                    cv2.LINE_AA,
                 )
                 p3 = homography.unproject_point(0.0, coord)
                 p4 = homography.unproject_point(w_sz, coord)
@@ -97,8 +127,9 @@ class DashboardUI:
                     panel,
                     (int(p3[0] * sx), int(p3[1] * sy)),
                     (int(p4[0] * sx), int(p4[1] * sy)),
-                    (40, 160, 40),
+                    (111, 150, 88),
                     1,
+                    cv2.LINE_AA,
                 )
 
             if homography.src_points is not None:
@@ -106,7 +137,7 @@ class DashboardUI:
                     [[int(pt[0] * sx), int(pt[1] * sy)] for pt in homography.src_points],
                     dtype=np.int32,
                 ).reshape(-1, 1, 2)
-                cv2.polylines(panel, [poly], isClosed=True, color=(0, 255, 0), thickness=2)
+                cv2.polylines(panel, [poly], True, _ACCENT, 1, cv2.LINE_AA)
 
         # Draw YOLO bounding boxes & base anchors
         for det in detections:
@@ -117,86 +148,41 @@ class DashboardUI:
             pu, pv = int(u * sx), int(v * sy)
 
             if det.get("is_knocked_over"):
-                color = (0, 0, 255)
+                color = _ALERT
             elif det.get("is_straddling"):
-                color = (0, 215, 255)
+                color = _WARNING
             else:
-                color = (255, 200, 40)
+                color = (225, 190, 132)
 
-            cv2.rectangle(panel, (px1, py1), (px2, py2), color, 1)
-            cv2.circle(panel, (pu, pv), 3, (255, 0, 255), -1)
+            cv2.rectangle(panel, (px1, py1), (px2, py2), color, 1, cv2.LINE_AA)
+            cv2.circle(panel, (pu, pv), 2, color, -1, cv2.LINE_AA)
             label = f"{det['fen_char']} {det['conf']:.2f}"
-            cv2.putText(
-                panel,
-                label,
-                (px1, max(12, py1 - 4)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                color,
-                1,
-                cv2.LINE_AA,
-            )
+            _text(panel, label, px1, max(10, py1 - 3), 0.32, color)
 
-        cv2.rectangle(panel, (0, 0), (225, 24), (15, 15, 15), -1)
-        cv2.putText(
-            panel,
-            "RAW CAM + BASE ANCHORS",
-            (8, 17),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.48,
-            (230, 230, 230),
-            1,
-            cv2.LINE_AA,
-        )
-        return panel
+        view = np.full((height, width, 3), _VIEW_BACKGROUND, dtype=np.uint8)
+        x, y = (width - frame_w) // 2, (height - frame_h) // 2
+        view[y:y + frame_h, x:x + frame_w] = panel
+        return view
 
     def _draw_warped_flow_panel(
         self,
         warped_frame: np.ndarray,
         flow_vis: Optional[np.ndarray],
-        motion_info: dict[str, Any],
+        size: int,
     ) -> np.ndarray:
-        """Bottom-Left (640x360): 70/30 warped board + optical flow heatmap + 8x8 grid."""
-        panel_w, panel_h = 640, 360
+        """Draw the overhead view as a square with a quiet flow overlay."""
+        panel = cv2.resize(warped_frame, (size, size), interpolation=cv2.INTER_AREA)
         if flow_vis is not None and flow_vis.shape == warped_frame.shape:
-            blended = cv2.addWeighted(warped_frame, 0.70, flow_vis, 0.30, 0.0)
-        else:
-            blended = warped_frame.copy()
-
-        # Draw 8x8 grid in 800x800 warped coordinates before resizing
-        sq = config.SQUARE_SIZE
-        for i in range(1, 8):
-            pos = i * sq
-            cv2.line(blended, (pos, 0), (pos, config.WARP_SIZE), (0, 255, 120), 1)
-            cv2.line(blended, (0, pos), (config.WARP_SIZE, pos), (0, 255, 120), 1)
+            flow = cv2.resize(flow_vis, (size, size), interpolation=cv2.INTER_AREA)
+            cv2.addWeighted(panel, 0.84, flow, 0.16, 0.0, dst=panel)
 
         for idx in range(8):
-            file_lbl = chr(ord("a") + idx)
-            rank_lbl = str(8 - idx)
-            cv2.putText(
-                blended, file_lbl, (idx * sq + 42, config.WARP_SIZE - 8),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2,
-            )
-            cv2.putText(
-                blended, rank_lbl, (6, idx * sq + 24),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2,
-            )
-
-        panel = cv2.resize(blended, (panel_w, panel_h), interpolation=cv2.INTER_AREA)
-
-        flow_mag = motion_info.get("flow_mag", 0.0)
-        diff_mag = motion_info.get("diff_mag", 0.0)
-        cv2.rectangle(panel, (0, 0), (345, 24), (15, 15, 15), -1)
-        cv2.putText(
-            panel,
-            f"WARPED 2D + FLOW (F:{flow_mag:.2f} D:{diff_mag:.1f})",
-            (8, 17),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.46,
-            (230, 230, 230),
-            1,
-            cv2.LINE_AA,
-        )
+            pos = idx * size // 8
+            if idx:
+                cv2.line(panel, (pos, 0), (pos, size - 1), (135, 151, 114), 1, cv2.LINE_AA)
+                cv2.line(panel, (0, pos), (size - 1, pos), (135, 151, 114), 1, cv2.LINE_AA)
+            _text(panel, chr(ord("a") + idx), pos + 10, size - 5, 0.32)
+            _text(panel, str(8 - idx), 4, pos + 11, 0.32)
         return panel
 
     def _square_center_px(self, square: chess.Square) -> tuple[int, int]:
@@ -265,207 +251,118 @@ class DashboardUI:
         for r in range(8):
             for c in range(8):
                 x1, y1 = c * self.sq_size, r * self.sq_size
-                x2, y2 = x1 + self.sq_size, y1 + self.sq_size
+                x2, y2 = x1 + self.sq_size - 1, y1 + self.sq_size - 1
                 sq = chess.square(c, 7 - r)
                 is_light = (r + c) % 2 == 0
                 color = _LIGHT_SQ_BGR if is_light else _DARK_SQ_BGR
                 if sq in highlight_squares:
-                    color = tuple(int(0.6 * c0 + 0.4 * c1) for c0, c1 in zip(color, _HIGHLIGHT_LAST_BGR))
+                    color = tuple(round(0.45 * c0 + 0.55 * c1) for c0, c1 in zip(color, _HIGHLIGHT_LAST_BGR))
                 cv2.rectangle(board_img, (x1, y1), (x2, y2), color, -1)
 
                 # Rank & file edge indices
                 if c == 0:
-                    cv2.putText(
-                        board_img, str(8 - r), (x1 + 3, y1 + 14),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.36, (45, 45, 45), 1, cv2.LINE_AA,
-                    )
+                    _text(board_img, str(8 - r), x1 + 4, y1 + 13, 0.35, (53, 70, 39))
                 if r == 7:
-                    cv2.putText(
-                        board_img, chr(ord("a") + c), (x2 - 11, y2 - 4),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.36, (45, 45, 45), 1, cv2.LINE_AA,
-                    )
+                    _text(board_img, chr(ord("a") + c), x2 - 10, y2 - 4, 0.35, (53, 70, 39))
+
+        move = None
+        if best_move_uci:
+            try:
+                move = chess.Move.from_uci(best_move_uci)
+            except ValueError:
+                pass
+        if move:
+            start = self._square_center_px(move.from_square)
+            end = self._square_center_px(move.to_square)
+            dx, dy = end[0] - start[0], end[1] - start[1]
+            length = np.hypot(dx, dy)
+            if board.piece_at(move.to_square):
+                inset = self.sq_size * 0.38 / length
+                end = (round(end[0] - dx * inset), round(end[1] - dy * inset))
+                length *= 1 - inset
+            overlay = board_img.copy()
+            cv2.arrowedLine(
+                overlay, start, end, _ARROW_BGR, thickness=3,
+                tipLength=12 / length, line_type=cv2.LINE_AA,
+            )
+            cv2.addWeighted(overlay, 0.75, board_img, 0.25, 0.0, dst=board_img)
 
         for sq, piece in board.piece_map().items():
             cx, cy = self._square_center_px(sq)
             self._draw_piece(board_img, cx, cy, piece.symbol())
 
-        # Draw Stockfish Best Move Arrow
-        if best_move_uci and len(best_move_uci) >= 4:
-            try:
-                bm = chess.Move.from_uci(best_move_uci)
-                p_from = self._square_center_px(bm.from_square)
-                p_to = self._square_center_px(bm.to_square)
-                cv2.arrowedLine(
-                    board_img, p_from, p_to, (20, 80, 20), thickness=7,
-                    tipLength=0.25, line_type=cv2.LINE_AA,
-                )
-                cv2.arrowedLine(
-                    board_img, p_from, p_to, _ARROW_GREEN_BGR, thickness=4,
-                    tipLength=0.25, line_type=cv2.LINE_AA,
-                )
-            except ValueError:
-                pass
-
         return board_img
 
-    def _draw_eval_bar(
-        self,
-        eval_cp: int,
-        eval_str: str,
-        height: int = 480,
-        width: int = 26,
-    ) -> np.ndarray:
-        """Draw a Lichess-style vertical White/Black evaluation bar beside the 2D board."""
-        bar = np.full((height, width, 3), (38, 40, 44), dtype=np.uint8)
-        # Sigmoid-like clamping so +-10 pawns fills ~96% of the bar cleanly
+    def _draw_eval_bar(self, eval_cp: int, height: int, width: int) -> np.ndarray:
+        """Draw the engine balance beside the board."""
+        bar = np.full((height, width, 3), _VIEW_BACKGROUND, dtype=np.uint8)
         clamped = max(-1000, min(1000, int(eval_cp)))
         white_frac = 0.5 + 0.46 * float(np.tanh(clamped / 400.0))
-        white_h = int(round(white_frac * height))
-        black_h = height - white_h
-
-        if white_h > 0:
-            cv2.rectangle(bar, (0, black_h), (width, height), (240, 240, 236), -1)
-        cv2.line(bar, (0, height // 2), (width, height // 2), (110, 115, 125), 1)
-        cv2.rectangle(bar, (0, 0), (width - 1, height - 1), (85, 90, 100), 1)
-
-        # Put score label on whichever side has more room or matching advantage
-        lbl = eval_str[:5]
-        if white_frac >= 0.5:
-            cv2.putText(
-                bar, lbl, (2, height - 8),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.30, (25, 25, 25), 1, cv2.LINE_AA,
-            )
-        else:
-            cv2.putText(
-                bar, lbl, (2, 14),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.30, (235, 235, 235), 1, cv2.LINE_AA,
-            )
+        bar[height - round(white_frac * height):] = _LIGHT_SQ_BGR
+        cv2.line(bar, (0, height // 2), (width - 1, height // 2), (120, 121, 116), 1)
+        cv2.rectangle(bar, (0, 0), (width - 1, height - 1), _PANEL_BORDER, 1)
         return bar
 
-    def _draw_telemetry_bar(
+    def _draw_analysis(
         self,
-        state_info: dict[str, Any],
+        canvas: np.ndarray,
+        x: int,
+        y: int,
+        width: int,
         best_move_uci: Optional[str],
         eval_str: str,
-        latency_ms: float,
-        fps: float,
         using_stockfish: bool,
-        best_move_san: Optional[str] = None,
-        pv_san: str = "",
-        depth: int = 0,
-    ) -> np.ndarray:
-        """Render 640x240 status, FEN, Stockfish recommendation, PV line, and anomaly banner."""
-        bar = np.full((240, 640, 3), (26, 28, 33), dtype=np.uint8)
-        status = state_info.get("status", "UNKNOWN")
-        status_col = _STATUS_COLORS.get(status, (200, 200, 200))
+        details: dict[str, Any],
+    ) -> None:
+        _card(canvas, x, y, width, 368)
+        left = x + 18
+        _text(canvas, "Engine analysis", left, y + 32, 0.60, bold=True)
+        engine = "Stockfish" if using_stockfish else "Minimax"
+        depth = int(details.get("depth", 0))
+        if depth > 0:
+            engine += f"  /  Depth {depth}"
+        _text(canvas, engine, left, y + 57, 0.43, _MUTED_TEXT)
 
-        # Status badge
-        cv2.rectangle(bar, (14, 12), (310, 44), status_col, -1)
-        cv2.putText(
-            bar, status, (22, 34),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.56, (15, 15, 15), 2, cv2.LINE_AA,
-        )
+        _text(canvas, "Best move", left, y + 100, 0.45, _MUTED_TEXT)
+        san = details.get("best_move_san")
+        _text(canvas, san or best_move_uci or "--", left, y + 146, 1.28, _ACCENT, bold=True)
+        if san and best_move_uci:
+            _text(canvas, best_move_uci, left, y + 169, 0.45, _MUTED_TEXT)
 
-        # Turn & FPS
-        turn = state_info.get("turn", "White")
-        check_tag = " [CHECK]" if state_info.get("is_check") else ""
-        engine_tag = "Stockfish" if using_stockfish else "Minimax"
-        cv2.putText(
-            bar, f"Turn: {turn}{check_tag} | FPS: {fps:.1f} ({engine_tag})",
-            (325, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (220, 225, 230), 1, cv2.LINE_AA,
-        )
+        cv2.line(canvas, (left, y + 192), (x + width - 18, y + 192), _PANEL_BORDER, 1)
+        _text(canvas, "Evaluation", left, y + 224, 0.45, _MUTED_TEXT)
+        _text(canvas, eval_str, left, y + 261, 0.90, bold=True)
 
-        # Stockfish Recommendation (SAN + UCI + Depth + Latency)
-        if best_move_san and best_move_uci:
-            move_lbl = f"{best_move_san} [{best_move_uci}]"
-        else:
-            move_lbl = best_move_uci if best_move_uci else "---"
-        depth_lbl = f" | d{depth}" if depth > 0 else ""
-        last_mv = state_info.get("last_move_uci") or "---"
-        cv2.putText(
-            bar,
-            f"Best: {move_lbl} ({eval_str}){depth_lbl} | {latency_ms:.0f}ms | Last: {last_mv}",
-            (16, 70),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.49,
-            (100, 255, 130),
-            1,
-            cv2.LINE_AA,
-        )
+        pv = str(details.get("pv_san") or "")
+        if pv:
+            _text(canvas, "Suggested line", left, y + 305, 0.45, _MUTED_TEXT)
+            for idx, line in enumerate(textwrap.wrap(pv, width=28, max_lines=2, placeholder="...")):
+                _text(canvas, line, left, y + 329 + idx * 18, 0.46)
 
-        # Principal variation line
-        if pv_san:
-            cv2.putText(
-                bar,
-                f"Line: {pv_san[:64]}",
-                (16, 92),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.42,
-                (155, 215, 255),
-                1,
-                cv2.LINE_AA,
-            )
+    def _draw_tracking(
+        self,
+        canvas: np.ndarray,
+        x: int,
+        y: int,
+        width: int,
+        fps: float,
+        latency_ms: float,
+        anomalies: list[str],
+    ) -> None:
+        _card(canvas, x, y, width, 192)
+        left = x + 18
+        _text(canvas, "Tracking", left, y + 32, 0.60, bold=True)
+        _text(canvas, "Frames / sec", left, y + 64, 0.42, _MUTED_TEXT)
+        _text(canvas, f"{fps:.1f}", left, y + 92, 0.71, bold=True)
+        _text(canvas, "Engine latency", x + 128, y + 64, 0.42, _MUTED_TEXT)
+        _text(canvas, f"{latency_ms:.0f} ms", x + 128, y + 92, 0.71, bold=True)
 
-        # FEN string
-        fen = state_info.get("fen", "")
-        cv2.putText(
-            bar,
-            f"FEN: {fen[:68]}",
-            (16, 114),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.40,
-            (185, 195, 205),
-            1,
-            cv2.LINE_AA,
-        )
-        if len(fen) > 68:
-            cv2.putText(
-                bar,
-                f"     {fen[68:136]}",
-                (16, 129),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.40,
-                (185, 195, 205),
-                1,
-                cv2.LINE_AA,
-            )
-
-        # Anomaly Banner
-        anomalies: list[str] = state_info.get("active_anomalies") or []
         if anomalies:
-            # Subtle 2 Hz flash between crimson and bright red
-            flash_on = int(time.time() * 3.0) % 2 == 0
-            banner_col = _ANOMALY_CRIMSON_BGR if flash_on else (0, 0, 150)
-            cv2.rectangle(bar, (14, 136), (626, 226), banner_col, -1)
-            cv2.rectangle(bar, (14, 136), (626, 226), (120, 120, 255), 2)
-
-            wrapped_lines: list[str] = []
-            for msg in anomalies[:2]:
-                wrapped_lines.extend(textwrap.wrap(msg, width=62)[:2])
-            for idx, line in enumerate(wrapped_lines[:3]):
-                cv2.putText(
-                    bar,
-                    line,
-                    (24, 162 + idx * 22),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.50,
-                    (255, 255, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
-        else:
-            cv2.putText(
-                bar,
-                "Hotkeys: [q] Quit  [c] Calib  [r] Reset  [u] Force Sync  [f] Rotate  [s] Save",
-                (16, 218),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.43,
-                (140, 150, 160),
-                1,
-                cv2.LINE_AA,
-            )
-
-        return bar
+            cv2.rectangle(canvas, (left, y + 108), (x + width - 18, y + 176), (53, 41, 63), -1)
+            cv2.line(canvas, (left, y + 108), (left, y + 176), _ALERT, 2)
+            lines = textwrap.wrap(" / ".join(anomalies[:2]), width=32, max_lines=5, placeholder="...")
+            for idx, line in enumerate(lines):
+                _text(canvas, line, left + 12, y + 122 + idx * 12, 0.41, _ALERT)
 
     def render(
         self,
@@ -482,51 +379,66 @@ class DashboardUI:
         using_stockfish: bool = True,
         engine_details: Optional[dict[str, Any]] = None,
     ) -> np.ndarray:
-        """Assemble the complete 1280x720 BGR dashboard canvas."""
-        canvas = np.full((self.height, self.width, 3), (24, 26, 30), dtype=np.uint8)
+        """Assemble the 1280x720 BGR dashboard around the tracked board."""
+        canvas = np.full((self.height, self.width, 3), _BACKGROUND, dtype=np.uint8)
         details = engine_details or {}
-        eval_cp = int(details.get("eval_cp", 0))
-        best_move_san = details.get("best_move_san")
-        pv_san = str(details.get("pv_san", ""))
-        depth = int(details.get("depth", 0))
 
-        top_left = self._draw_raw_panel(
-            raw_frame, homography, det_info.get("raw_detections", [])
-        )
-        bot_left = self._draw_warped_flow_panel(
-            warped_frame, motion_info.get("flow_vis"), motion_info
-        )
-        board_img = self._draw_digital_board(
-            state_info["fen"],
-            state_info.get("last_move_uci"),
-            best_move_uci,
-        )
-        eval_bar = self._draw_eval_bar(eval_cp, eval_str, height=self.board_size, width=26)
-        telemetry_bar = self._draw_telemetry_bar(
-            state_info,
-            best_move_uci,
-            eval_str,
-            latency_ms,
-            fps,
-            using_stockfish,
-            best_move_san=best_move_san,
-            pv_san=pv_san,
-            depth=depth,
+        _text(canvas, "Blitz Chess Tracker", 24, 48, 1.02, bold=True)
+        status = state_info.get("status", "UNKNOWN")
+        status_label = status.capitalize()
+        status_color = _STATUS_COLORS.get(status, _MUTED_TEXT)
+        (status_width, _), _ = cv2.getTextSize(status_label, cv2.FONT_HERSHEY_DUPLEX, 0.51, 1)
+        status_x = self.width - 24 - status_width - 48
+        _card(canvas, status_x, 24, status_width + 48, 34)
+        cv2.circle(canvas, (status_x + 17, 41), 4, status_color, -1, cv2.LINE_AA)
+        _text(canvas, status_label, status_x + 30, 46, 0.51, status_color, bold=True)
+
+        # Camera and overhead feeds
+        _card(canvas, 24, 76, 392, 278)
+        _text(canvas, "Camera feed", 42, 108, 0.60, bold=True)
+        canvas[120:339, 36:404] = self._draw_raw_panel(
+            raw_frame, homography, det_info.get("raw_detections", []), width=368, height=219,
         )
 
-        # Left column (640x720)
-        canvas[0:360, 0:640] = top_left
-        canvas[360:720, 0:640] = bot_left
+        _card(canvas, 24, 370, 392, 282)
+        _text(canvas, "Overhead view", 42, 402, 0.60, bold=True)
+        canvas[414:638, 36:260] = self._draw_warped_flow_panel(
+            warped_frame, motion_info.get("flow_vis"), size=224,
+        )
+        _text(canvas, "Optical flow", 279, 446, 0.43, _MUTED_TEXT)
+        _text(canvas, f"{motion_info.get('flow_mag', 0.0):.2f}", 279, 473, 0.68, bold=True)
+        _text(canvas, "Frame difference", 279, 520, 0.43, _MUTED_TEXT)
+        _text(canvas, f"{motion_info.get('diff_mag', 0.0):.1f}", 279, 547, 0.68, bold=True)
 
-        # Right column (640x720): eval bar + 480x480 board on top + 640x240 telemetry below
-        board_x = 640 + (640 - self.board_size) // 2  # 720
-        canvas[0:self.board_size, board_x - 36:board_x - 10] = eval_bar
-        canvas[0:self.board_size, board_x:board_x + self.board_size] = board_img
-        canvas[self.board_size:720, 640:1280] = telemetry_bar
+        # Tracked position and evaluation
+        _card(canvas, 432, 76, 552, 576)
+        _text(canvas, "Tracked board", 450, 108, 0.60, bold=True)
+        turn = state_info.get("turn", "White")
+        turn_label = f"{turn} to move"
+        if state_info.get("is_check"):
+            turn_label += " / Check"
+        (turn_width, _), _ = cv2.getTextSize(turn_label, cv2.FONT_HERSHEY_SIMPLEX, 0.47, 1)
+        _text(canvas, turn_label, 962 - turn_width, 108, 0.47, _ACCENT)
+        board_x, board_y = 482, 128
+        canvas[board_y:board_y + self.board_size, board_x:board_x + self.board_size] = (
+            self._draw_digital_board(state_info["fen"], state_info.get("last_move_uci"), best_move_uci)
+        )
+        canvas[board_y:board_y + self.board_size, 452:470] = self._draw_eval_bar(
+            int(details.get("eval_cp", 0)), height=self.board_size, width=18,
+        )
+        last_move = state_info.get("last_move_uci") or "--"
+        _text(canvas, f"Last move   {last_move}", board_x, 634, 0.45, _MUTED_TEXT)
 
-        # Subtle panel dividers
-        cv2.line(canvas, (640, 0), (640, 720), (70, 75, 85), 2)
-        cv2.line(canvas, (0, 360), (640, 360), (70, 75, 85), 2)
-        cv2.line(canvas, (640, 480), (1280, 480), (70, 75, 85), 2)
+        self._draw_analysis(canvas, 1000, 76, 256, best_move_uci, eval_str, using_stockfish, details)
+        self._draw_tracking(
+            canvas, 1000, 460, 256, fps, latency_ms, state_info.get("active_anomalies") or [],
+        )
 
+        cv2.line(canvas, (24, 664), (self.width - 25, 664), _PANEL_BORDER, 1)
+        _text(canvas, "FEN", 24, 683, 0.40, _MUTED_TEXT)
+        _text(canvas, state_info["fen"], 62, 683, 0.40)
+        _text(
+            canvas, "[c] Calibrate    [f] Rotate    [u] Resync    [r] Reset    [s] Screenshot    [q] Quit",
+            24, 705, 0.43, _MUTED_TEXT,
+        )
         return canvas
