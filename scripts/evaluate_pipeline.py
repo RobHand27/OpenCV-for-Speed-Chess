@@ -125,7 +125,7 @@ def run_synthetic_benchmark(seed: int = 42) -> dict[str, float]:
     def _stabilize_and_step(board: chess.Board, custom_dets: Optional[list[dict[str, Any]]] = None,
                             hand_rect: Optional[tuple[int, int, int, int]] = None,
                             blur_ksize: int = 0) -> tuple[dict[str, Any], float]:
-        state_info = {}
+        state_info: dict[str, Any] = {}
         t_start = time.perf_counter()
         # Run cooldown + consensus frames (COOLDOWN_FRAMES + CONSENSUS_BUFFER_SIZE)
         total_frames = config.COOLDOWN_FRAMES + config.CONSENSUS_BUFFER_SIZE + 1
@@ -145,15 +145,18 @@ def run_synthetic_benchmark(seed: int = 42) -> dict[str, float]:
             if motion_info["is_stable"]:
                 detector.set_mock_detections(dets)
                 det_info = detector.detect_and_map(frame, homography)
+                vis_occ = homography.compute_square_occupancy(warped)
                 state_info = validator.update_state(
                     det_info["grid"],
                     det_info["physical_anomalies"],
                     is_stable=True,
                     conf_grid=det_info["conf_grid"],
                     square_candidates=det_info["square_candidates"],
+                    visual_occupancy=vis_occ,
+                    square_changed=motion_info.get("square_changed"),
                 )
                 if state_info["status"] in ("VALID / READY", "MOVE ACCEPTED"):
-                    motion_gate.mark_board_confirmed()
+                    motion_gate.mark_board_confirmed(raw_frame=frame, warped_frame=warped)
             else:
                 state_info = validator.update_state([], [], is_stable=False)
         elapsed_ms = (time.perf_counter() - t_start) * 1000.0
@@ -165,11 +168,15 @@ def run_synthetic_benchmark(seed: int = 42) -> dict[str, float]:
 
     legal_total = 0
     legal_correct = 0
+    legal_false_alarms = 0
+    legal_checks = 0
+    hall_tested = 0
+    hall_rejected = 0
     occlusion_frames = 0
     occlusion_false_triggers = 0
     latencies_ms: list[float] = []
 
-    for uci in uci_moves:
+    for step_idx, uci in enumerate(uci_moves):
         # 1. Simulate 5 frames of sweeping hand across the board + blur
         for sweep_idx in range(5):
             hx1 = 650 - sweep_idx * 110
@@ -184,8 +191,9 @@ def run_synthetic_benchmark(seed: int = 42) -> dict[str, float]:
                 detector.set_mock_detections(dets)
                 det_info = detector.detect_and_map(frame, homography)
                 st = validator.update_state(det_info["grid"], det_info["physical_anomalies"], True)
-                if st["status"] in ("MOVE ACCEPTED", "ILLEGAL MOVE DETECTED"):
+                if st["status"] in ("MOVE ACCEPTED", "ILLEGAL MOVE DETECTED", "PHYSICAL ANOMALY"):
                     occlusion_false_triggers += 1
+                    legal_false_alarms += 1
             else:
                 validator.update_state([], [], is_stable=False)
 
@@ -211,8 +219,34 @@ def run_synthetic_benchmark(seed: int = 42) -> dict[str, float]:
         latencies_ms.append(total_latency_ms)
 
         legal_total += 1
+        legal_checks += 1
+        if state_info.get("status") in ("ILLEGAL MOVE DETECTED", "PHYSICAL ANOMALY"):
+            legal_false_alarms += 1
         if validator.board.board_fen() == sim_board.board_fen() and best_mv is not None:
             legal_correct += 1
+
+        # 3b. Inject King e1->f1 / Rank-1 hallucination noise on static valid board (before castling!)
+        if step_idx == 5:
+            hall_tested += 1
+            _, clean_dets = _render_synthetic_board_frame(sim_board, homography.H_inv, rng=rng)
+            e1_px = homography.unproject_point(450.0, 750.0)
+            f1_px = homography.unproject_point(550.0, 750.0)
+            # Remove White King on e1 and inject hallucinated King on empty f1!
+            hall_dets = [
+                d for d in clean_dets
+                if not (d["cls_id"] == _FEN_TO_CLASS_ID["K"] and abs(d["bbox"][0] + 21.0 - e1_px[0]) < 25.0)
+            ]
+            hall_dets.append({
+                "bbox": (f1_px[0] - 21.0, f1_px[1] - 59.0, f1_px[0] + 21.0, f1_px[1] + 15.0),
+                "cls_id": _FEN_TO_CLASS_ID["K"],
+                "conf": 0.72,
+            })
+            st_hall, _ = _stabilize_and_step(sim_board, custom_dets=hall_dets)
+            legal_checks += 1
+            if st_hall.get("status") in ("ILLEGAL MOVE DETECTED", "PHYSICAL ANOMALY"):
+                legal_false_alarms += 1
+            if validator.board.board_fen() == sim_board.board_fen():
+                hall_rejected += 1
 
     # 4. Injected Anomaly Suite
     anomalies_total = 0
@@ -271,16 +305,144 @@ def run_synthetic_benchmark(seed: int = 42) -> dict[str, float]:
     fen_acc = 100.0 * legal_correct / max(1, legal_total)
     false_trig = 100.0 * occlusion_false_triggers / max(1, occlusion_frames)
     anom_rate = 100.0 * anomalies_caught / max(1, anomalies_total)
+    missed_rate = 100.0 - anom_rate
+    false_alarm_rate = 100.0 * legal_false_alarms / max(1, legal_checks + occlusion_frames)
+    hall_stab = 100.0 * hall_rejected / max(1, hall_tested)
     mean_lat = float(np.mean(latencies_ms)) if latencies_ms else 0.0
 
     return {
         "legal_move_fen_accuracy_pct": fen_acc,
         "hand_occlusion_false_trigger_pct": false_trig,
+        "hallucination_rejection_pct": hall_stab,
         "anomaly_catch_rate_pct": anom_rate,
+        "anomaly_missed_rate_pct": missed_rate,
+        "anomaly_false_alarm_rate_pct": false_alarm_rate,
         "mean_engine_response_latency_ms": mean_lat,
         "legal_moves_evaluated": float(legal_total),
         "occlusion_frames_evaluated": float(occlusion_frames),
         "anomalies_evaluated": float(anomalies_total),
+    }
+
+
+def run_frame_by_frame_baseline(seed: int = 42) -> dict[str, float]:
+    """Run raw single-frame baseline (no MotionGate, no consensus, no reconciliation) on same benchmark."""
+    rng = random.Random(seed)
+    homography = _build_angled_homography()
+    assert homography.H_inv is not None
+    detector = ChessPieceDetector(use_mock=True)
+
+    uci_moves = [
+        "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4",
+        "g8f6", "e1g1", "f8e7", "d2d4", "e5d4", "f3d4", "c6d4",
+    ]
+    sim_board = chess.Board()
+    tracked_board = chess.Board()
+
+    def _raw_check(frame: np.ndarray, dets: list[dict[str, Any]]) -> str:
+        detector.set_mock_detections(dets)
+        det_info = detector.detect_and_map(frame, homography)
+        if det_info["physical_anomalies"]:
+            return "PHYSICAL ANOMALY"
+        obs_fen = ChessStateValidator().grid_to_board_fen(det_info["grid"])
+        if obs_fen == tracked_board.board_fen():
+            return "VALID / READY"
+        for mv in tracked_board.legal_moves:
+            tb = tracked_board.copy(stack=False)
+            tb.push(mv)
+            if tb.board_fen() == obs_fen:
+                tracked_board.push(mv)
+                return "MOVE ACCEPTED"
+        return "ILLEGAL MOVE DETECTED"
+
+    legal_total = 0
+    legal_correct = 0
+    occlusion_frames = 0
+    occlusion_false_triggers = 0
+    false_alarms = 0
+    checks = 0
+    hall_rejected = 0
+
+    for step_idx, uci in enumerate(uci_moves):
+        for sweep_idx in range(5):
+            hx1 = 650 - sweep_idx * 110
+            frame, dets = _render_synthetic_board_frame(
+                sim_board, homography.H_inv, hand_rect=(max(0, hx1), 220, min(800, hx1 + 170), 799),
+                blur_ksize=5, rng=rng,
+            )
+            # Hand obscures pieces under it
+            st = _raw_check(frame, dets[:-4] if len(dets) > 4 else dets)
+            occlusion_frames += 1
+            if st != "VALID / READY":
+                occlusion_false_triggers += 1
+                false_alarms += 1
+
+        sim_board.push(chess.Move.from_uci(uci))
+        # Simulate settle frames where frame 2 has a 1-frame piece dropout
+        last_st = "VALID / READY"
+        for f_idx in range(3):
+            frame, dets = _render_synthetic_board_frame(sim_board, homography.H_inv, rng=rng)
+            if f_idx == 1 and len(dets) > 5:
+                dets = dets[:-1]
+            last_st = _raw_check(frame, dets)
+            checks += 1
+            if last_st in ("ILLEGAL MOVE DETECTED", "PHYSICAL ANOMALY"):
+                false_alarms += 1
+        legal_total += 1
+        if tracked_board.board_fen() == sim_board.board_fen():
+            legal_correct += 1
+
+        if step_idx == 5:
+            frame, clean_dets = _render_synthetic_board_frame(sim_board, homography.H_inv, rng=rng)
+            e1_px = homography.unproject_point(450.0, 750.0)
+            f1_px = homography.unproject_point(550.0, 750.0)
+            hall_dets = [
+                d for d in clean_dets
+                if not (d["cls_id"] == _FEN_TO_CLASS_ID["K"] and abs(d["bbox"][0] + 21.0 - e1_px[0]) < 25.0)
+            ]
+            hall_dets.append({
+                "bbox": (f1_px[0] - 21.0, f1_px[1] - 59.0, f1_px[0] + 21.0, f1_px[1] + 15.0),
+                "cls_id": _FEN_TO_CLASS_ID["K"],
+                "conf": 0.72,
+            })
+            st_h = _raw_check(frame, hall_dets)
+            checks += 1
+            if st_h in ("ILLEGAL MOVE DETECTED", "PHYSICAL ANOMALY"):
+                false_alarms += 1
+            if tracked_board.board_fen() == sim_board.board_fen():
+                hall_rejected += 1
+
+    # Anomaly checks (exact same 4 injected anomalies)
+    anoms_caught = 0
+    f_a, base_dets = _render_synthetic_board_frame(sim_board, homography.H_inv, rng=rng)
+    sp = homography.unproject_point(497.0, 550.0)
+    base_dets.append({"bbox": (sp[0] - 20, sp[1] - 40, sp[0] + 20, sp[1] + 10), "cls_id": _FEN_TO_CLASS_ID["P"], "conf": 0.90})
+    if _raw_check(f_a, base_dets) == "PHYSICAL ANOMALY":
+        anoms_caught += 1
+
+    f_b, ko_dets = _render_synthetic_board_frame(sim_board, homography.H_inv, rng=rng)
+    kp = homography.unproject_point(350.0, 450.0)
+    ko_dets.append({"bbox": (kp[0] - 42, kp[1] - 20, kp[0] + 42, kp[1] + 20), "cls_id": _FEN_TO_CLASS_ID["Q"], "conf": 0.91})
+    if _raw_check(f_b, ko_dets) == "PHYSICAL ANOMALY":
+        anoms_caught += 1
+
+    ib = sim_board.copy(); ib.remove_piece_at(chess.A2); ib.set_piece_at(chess.A5, chess.Piece(chess.PAWN, chess.WHITE))
+    f_c, d_c = _render_synthetic_board_frame(ib, homography.H_inv, rng=rng)
+    if _raw_check(f_c, d_c) == "ILLEGAL MOVE DETECTED":
+        anoms_caught += 1
+
+    ob = sim_board.copy(); ob.remove_piece_at(chess.H7); ob.set_piece_at(chess.H6, chess.Piece(chess.PAWN, chess.BLACK))
+    f_d, d_d = _render_synthetic_board_frame(ob, homography.H_inv, rng=rng)
+    if _raw_check(f_d, d_d) == "ILLEGAL MOVE DETECTED":
+        anoms_caught += 1
+
+    anom_rate = 100.0 * anoms_caught / 4.0
+    return {
+        "legal_move_fen_accuracy_pct": 100.0 * legal_correct / max(1, legal_total),
+        "hand_occlusion_false_trigger_pct": 100.0 * occlusion_false_triggers / max(1, occlusion_frames),
+        "hallucination_rejection_pct": 100.0 * hall_rejected,
+        "anomaly_catch_rate_pct": anom_rate,
+        "anomaly_missed_rate_pct": 100.0 - anom_rate,
+        "anomaly_false_alarm_rate_pct": 100.0 * false_alarms / max(1, checks + occlusion_frames),
     }
 
 
@@ -310,6 +472,8 @@ def evaluate_video(video_path: Path, gt_path: Path, weights_path: str) -> dict[s
     legal_hits = 0
     occ_false = 0
     anom_hits = 0
+    non_anom_checks = 0
+    anom_false_alarms = 0
     latencies: list[float] = []
     frame_idx = 0
 
@@ -322,20 +486,29 @@ def evaluate_video(video_path: Path, gt_path: Path, weights_path: str) -> dict[s
             motion_info = motion_gate.update(warped)
             if motion_info["is_stable"]:
                 t0 = time.perf_counter()
-                det_info = detector.detect_and_map(frame, homography)
+                det_info = detector.detect_and_map(
+                    frame, homography, expected_pieces=len(validator.board.piece_map())
+                )
+                vis_occ = homography.compute_square_occupancy(warped)
                 st = validator.update_state(
                     det_info["grid"],
                     det_info["physical_anomalies"],
                     is_stable=True,
                     conf_grid=det_info["conf_grid"],
                     square_candidates=det_info["square_candidates"],
+                    visual_occupancy=vis_occ,
+                    square_changed=motion_info.get("square_changed"),
                 )
-                if st["status"] in ("VALID / READY", "MOVE ACCEPTED"):
-                    motion_gate.mark_board_confirmed()
+                if st["status"] in ("VALID / READY", "MOVE ACCEPTED", "BOARD RESYNCED"):
+                    motion_gate.mark_board_confirmed(raw_frame=frame, warped_frame=warped)
                     engine.get_recommendation(st["fen"])
                     latencies.append((time.perf_counter() - t0) * 1000.0)
-                if frame_idx in occlusion_set and st["status"] in ("MOVE ACCEPTED", "ILLEGAL MOVE DETECTED"):
+                if frame_idx in occlusion_set and st["status"] in ("MOVE ACCEPTED", "ILLEGAL MOVE DETECTED", "PHYSICAL ANOMALY"):
                     occ_false += 1
+                if frame_idx not in anomaly_frames:
+                    non_anom_checks += 1
+                    if st["status"] in ("PHYSICAL ANOMALY", "ILLEGAL MOVE DETECTED"):
+                        anom_false_alarms += 1
             else:
                 st = validator.update_state([], [], is_stable=False)
 
@@ -350,10 +523,13 @@ def evaluate_video(video_path: Path, gt_path: Path, weights_path: str) -> dict[s
         cap.release()
         engine.close()
 
+    anom_rate = 100.0 * anom_hits / max(1, len(anomaly_frames))
     return {
         "legal_move_fen_accuracy_pct": 100.0 * legal_hits / max(1, legal_checked),
         "hand_occlusion_false_trigger_pct": 100.0 * occ_false / max(1, len(occlusion_set)),
-        "anomaly_catch_rate_pct": 100.0 * anom_hits / max(1, len(anomaly_frames)),
+        "anomaly_catch_rate_pct": anom_rate,
+        "anomaly_missed_rate_pct": 100.0 - anom_rate if anomaly_frames else 0.0,
+        "anomaly_false_alarm_rate_pct": 100.0 * anom_false_alarms / max(1, non_anom_checks),
         "mean_engine_response_latency_ms": float(np.mean(latencies)) if latencies else 0.0,
     }
 
@@ -369,17 +545,28 @@ def main() -> None:
     if args.video and args.ground_truth:
         results = evaluate_video(Path(args.video), Path(args.ground_truth), args.weights)
         mode = f"Video Evaluation ({args.video})"
+        print(f"\n=== {mode} ===")
+        print(f"{'Metric':<42} | {'Measured':<12} | {'Target'}")
+        print("-" * 74)
+        print(f"{'Legal Blitz Move FEN Accuracy (%)':<42} | {results['legal_move_fen_accuracy_pct']:>10.2f}% | >= 90.0%")
+        print(f"{'Hand Occlusion False-Trigger Rate (%)':<42} | {results['hand_occlusion_false_trigger_pct']:>10.2f}% | 0.0%")
+        print(f"{'Anomaly Catch Rate (%)':<42} | {results['anomaly_catch_rate_pct']:>10.2f}% | 100.0%")
+        print(f"{'Anomaly Missed-Event Rate (%)':<42} | {results['anomaly_missed_rate_pct']:>10.2f}% | 0.0%")
+        print(f"{'Anomaly False-Alarm Rate (%)':<42} | {results['anomaly_false_alarm_rate_pct']:>10.2f}% | 0.0%")
+        print(f"{'Mean Engine Response Latency (ms)':<42} | {results['mean_engine_response_latency_ms']:>9.1f}ms | < 1000.0ms")
     else:
         results = run_synthetic_benchmark()
-        mode = "End-to-End Synthetic Blitz Benchmark"
-
-    print(f"\n=== {mode} ===")
-    print(f"{'Metric':<42} | {'Measured':<12} | {'Target'}")
-    print("-" * 74)
-    print(f"{'Legal Blitz Move FEN Accuracy (%)':<42} | {results['legal_move_fen_accuracy_pct']:>10.2f}% | >= 90.0%")
-    print(f"{'Hand Occlusion False-Trigger Rate (%)':<42} | {results['hand_occlusion_false_trigger_pct']:>10.2f}% | 0.0%")
-    print(f"{'Anomaly Catch Rate (%)':<42} | {results['anomaly_catch_rate_pct']:>10.2f}% | 100.0%")
-    print(f"{'Mean Engine Response Latency (ms)':<42} | {results['mean_engine_response_latency_ms']:>9.1f}ms | < 1000.0ms")
+        baseline = run_frame_by_frame_baseline()
+        print("\n=== Synthetic Ablation: Raw Frame-by-Frame vs Temporal Tracking + Recovery ===")
+        print(f"{'Metric':<40} | {'Frame-by-Frame':<14} | {'Temporal Pipeline':<17} | {'Target'}")
+        print("-" * 90)
+        print(f"{'Legal Blitz Move FEN Accuracy (%)':<40} | {baseline['legal_move_fen_accuracy_pct']:>12.2f}% | {results['legal_move_fen_accuracy_pct']:>15.2f}% | >= 90.0%")
+        print(f"{'King e1->f1 Hallucination Blocked (%)':<40} | {baseline['hallucination_rejection_pct']:>12.2f}% | {results['hallucination_rejection_pct']:>15.2f}% | 100.0%")
+        print(f"{'Hand Occlusion False-Trigger Rate (%)':<40} | {baseline['hand_occlusion_false_trigger_pct']:>12.2f}% | {results['hand_occlusion_false_trigger_pct']:>15.2f}% | 0.0%")
+        print(f"{'Anomaly Catch Rate (%)':<40} | {baseline['anomaly_catch_rate_pct']:>12.2f}% | {results['anomaly_catch_rate_pct']:>15.2f}% | 100.0%")
+        print(f"{'Anomaly Missed-Event Rate (%)':<40} | {baseline['anomaly_missed_rate_pct']:>12.2f}% | {results['anomaly_missed_rate_pct']:>15.2f}% | 0.0%")
+        print(f"{'Anomaly False-Alarm Rate (%)':<40} | {baseline['anomaly_false_alarm_rate_pct']:>12.2f}% | {results['anomaly_false_alarm_rate_pct']:>15.2f}% | 0.0%")
+        print(f"{'Mean Engine Response Latency (ms)':<40} | {'N/A':>13} | {results['mean_engine_response_latency_ms']:>14.1f}ms | < 1000.0ms")
 
 
 if __name__ == "__main__":

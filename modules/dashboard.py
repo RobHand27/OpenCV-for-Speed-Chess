@@ -68,6 +68,10 @@ class DashboardUI:
         self.board_size = config.BOARD_UI_SIZE
         self.sq_size = config.BOARD_UI_SQUARE
         self._piece_icons = self._load_piece_icons()
+        self._cached_board_key: Optional[tuple[str, Optional[str], Optional[str]]] = None
+        self._cached_board_img: Optional[np.ndarray] = None
+        self._cached_eval_key: Optional[tuple[int, int, int]] = None
+        self._cached_eval_img: Optional[np.ndarray] = None
 
     def _load_piece_icons(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         icons: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -172,8 +176,11 @@ class DashboardUI:
     ) -> np.ndarray:
         """Draw the overhead view as a square with a quiet flow overlay."""
         panel = cv2.resize(warped_frame, (size, size), interpolation=cv2.INTER_AREA)
-        if flow_vis is not None and flow_vis.shape == warped_frame.shape:
-            flow = cv2.resize(flow_vis, (size, size), interpolation=cv2.INTER_AREA)
+        if flow_vis is not None and flow_vis.ndim == 3 and flow_vis.shape[2] == 3:
+            if flow_vis.shape[0] != size or flow_vis.shape[1] != size:
+                flow = cv2.resize(flow_vis, (size, size), interpolation=cv2.INTER_LINEAR)
+            else:
+                flow = flow_vis
             cv2.addWeighted(panel, 0.84, flow, 0.16, 0.0, dst=panel)
 
         for idx in range(8):
@@ -236,6 +243,10 @@ class DashboardUI:
         best_move_uci: Optional[str],
     ) -> np.ndarray:
         """Render 480x480 digital chessboard with pieces, last-move tint, and Stockfish arrow."""
+        cache_key = (board_fen_full, last_move_uci, best_move_uci)
+        if self._cached_board_key == cache_key and self._cached_board_img is not None:
+            return self._cached_board_img
+
         board_img = np.zeros((self.board_size, self.board_size, 3), dtype=np.uint8)
         board = chess.Board(board_fen_full)
 
@@ -291,16 +302,24 @@ class DashboardUI:
             cx, cy = self._square_center_px(sq)
             self._draw_piece(board_img, cx, cy, piece.symbol())
 
+        self._cached_board_key = cache_key
+        self._cached_board_img = board_img
         return board_img
 
     def _draw_eval_bar(self, eval_cp: int, height: int, width: int) -> np.ndarray:
         """Draw the engine balance beside the board."""
+        eval_key = (int(eval_cp), height, width)
+        if self._cached_eval_key == eval_key and self._cached_eval_img is not None:
+            return self._cached_eval_img
+
         bar = np.full((height, width, 3), _VIEW_BACKGROUND, dtype=np.uint8)
         clamped = max(-1000, min(1000, int(eval_cp)))
         white_frac = 0.5 + 0.46 * float(np.tanh(clamped / 400.0))
         bar[height - round(white_frac * height):] = _LIGHT_SQ_BGR
         cv2.line(bar, (0, height // 2), (width - 1, height // 2), (120, 121, 116), 1)
         cv2.rectangle(bar, (0, 0), (width - 1, height - 1), _PANEL_BORDER, 1)
+        self._cached_eval_key = eval_key
+        self._cached_eval_img = bar
         return bar
 
     def _draw_analysis(

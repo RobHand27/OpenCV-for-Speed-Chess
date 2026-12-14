@@ -15,8 +15,12 @@ CORNER_POSE_WEIGHTS_PATH = str(BASE_DIR / "models" / "corners_best.pt")
 CORNER_POSE_CONF_THRESHOLD = 0.45
 CORNER_POSE_IMGSZ = 1024
 YOLO_CONF_THRESHOLD = 0.25
-YOLO_IOU_THRESHOLD = 0.45
-YOLO_IMGSZ = 1024
+YOLO_IOU_THRESHOLD = 0.55
+YOLO_IMGSZ = 640
+YOLO_USE_COREML = True      # Automatically use/export CoreML (.mlpackage) on Apple Silicon
+YOLO_ROI_CROP = True        # Crop tightly around calibrated board quad before YOLO inference
+YOLO_STATIC_SKIP_DIFF = 5.0 # Skip redundant YOLO when board is VALID/READY and diff_mag < threshold
+YOLO_STATIC_REFRESH_FRAMES = 6  # Force periodic YOLO check even when static scene looks unchanged
 # Class-agnostic NMS prevents the detector from emitting overlapping boxes
 # of different piece classes (e.g. 'Q' and 'K') on the same physical piece.
 YOLO_AGNOSTIC_NMS = True
@@ -49,10 +53,10 @@ CLASS_ID_TO_FEN = {
 }
 
 # --- Optical Flow & Motion Gate ---
-MOTION_DOWNSCALE_SIZE = 400
-MOTION_FLOW_THRESHOLD = 1.75  # Mean dense optical flow magnitude (px/frame)
+MOTION_DOWNSCALE_SIZE = 200
+MOTION_FLOW_THRESHOLD = 1.75  # Mean dense optical flow magnitude (400px-normalized px/frame)
 MOTION_DIFF_THRESHOLD = 18.0  # Mean grayscale abs difference
-MOTION_MAX_PATCH_FLOW = 6.0   # 98th percentile flow magnitude (catches localized fingertips)
+MOTION_MAX_PATCH_FLOW = 6.0   # 98th percentile flow magnitude (400px-normalized, catches fingertips)
 COOLDOWN_FRAMES = 1           # Consecutive quiescent frames before stabilizing
 # Connected-component area ratio vs last stable frame that flags a stationary hand
 STATIC_OCCLUSION_BLOB_RATIO = 0.08
@@ -61,6 +65,7 @@ MIN_SHARPNESS_RATIO = 0.35
 
 # --- Physical Anomaly Thresholds ---
 STRADDLE_MARGIN_PX = 5
+BORDER_CANDIDATE_MARGIN_PX = 18  # Record soft neighbor square candidate near boundaries
 KNOCKED_OVER_ASPECT_RATIO = 1.35
 TALL_PIECE_CHARS = ("K", "Q", "R", "B", "k", "q", "r", "b")
 
@@ -69,6 +74,7 @@ CONSENSUS_BUFFER_SIZE = 3
 # Minimum number of frames in the buffer that must agree on a square's state
 # (2 of 3 filters out single-frame YOLO dropout on one piece while remaining responsive)
 SQUARE_CONSENSUS_MIN_VOTES = 2
+ILLEGAL_CONFIRM_FRAMES = 2  # Ambiguous multi-square noise must persist before flagging illegal
 # Allow a 1-square occluded/missed piece match when only 1 legal move fits
 ENABLE_ONE_SQUARE_TOLERANCE = True
 # Allow accepting a unique legal move when up to N static pieces are occluded (e.g., player's sleeve)
@@ -86,7 +92,7 @@ CONFUSION_HIGH_CONF_CUTOFF = 0.80
 
 # --- Stockfish Engine ---
 STOCKFISH_PATH = "stockfish"
-STOCKFISH_TIME_LIMIT_MS = 350
+STOCKFISH_TIME_LIMIT_MS = 200
 STOCKFISH_THREADS = 2
 STOCKFISH_HASH_MB = 64
 

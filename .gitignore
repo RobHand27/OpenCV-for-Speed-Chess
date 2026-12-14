@@ -24,12 +24,13 @@ data/*.tar
 data/*.tar.gz
 data/*.tgz
 
-# Auto-downloaded Ultralytics base weights & local training run artifacts
+# Auto-downloaded Ultralytics base weights & local training / exported runtime artifacts
 yolov8*.pt
 yolo11*.pt
 runs/
 *.onnx
 *.engine
+*.mlpackage/
 
 # Keep custom-trained deployment weights & sample test video tracked
 !models/.gitkeep

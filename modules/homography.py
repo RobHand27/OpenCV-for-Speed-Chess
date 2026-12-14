@@ -44,6 +44,25 @@ class BoardHomography:
         if self.calibration_file and Path(self.calibration_file).exists():
             self.load_calibration(self.calibration_file)
 
+    def snapshot(self) -> "BoardHomography":
+        """Return a lightweight thread-safe geometry snapshot without disk/model state."""
+        snap = object.__new__(BoardHomography)
+        snap.calibration_file = ""
+        snap.corner_weights_path = ""
+        snap._corner_model = None
+        snap._corner_device = "cpu"
+        snap._prev_track_gray = None
+        snap._prev_track_pts = None
+        snap._track_frame_counter = self._track_frame_counter
+        snap._initial_area = self._initial_area
+        snap.src_points = None if self.src_points is None else self.src_points.copy()
+        snap.H = None if self.H is None else self.H.copy()
+        snap.H_inv = None if self.H_inv is None else self.H_inv.copy()
+        snap.board_rotation = self.board_rotation
+        snap._base_dst_points = self._base_dst_points.copy()
+        snap.dst_points = self.dst_points.copy()
+        return snap
+
     def _compute_homography(self, save: bool = True) -> np.ndarray:
         """Compute H and H_inv from current src_points and dst_points."""
         if self.src_points is None or self.src_points.shape != (4, 2):

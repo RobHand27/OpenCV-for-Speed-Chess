@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import platform
+import queue
+import threading
 from typing import Any, Optional
 
 import cv2
@@ -68,6 +71,7 @@ class ChessPieceDetector:
         self.use_mock = use_mock
         self.model: Any = None
         self.device: str = self._select_device()
+        self.backend: str = "mock" if use_mock else "pytorch"
         self.class_id_to_fen: dict[int, str] = dict(config.CLASS_ID_TO_FEN)
         self.mock_detections: list[dict[str, Any]] = []
         # Precompute gamma lookup tables for fast dual-pass highlight/shadow recovery
@@ -85,10 +89,87 @@ class ChessPieceDetector:
                     f"YOLO weights not found at '{self.weights_path}'. "
                     "Train weights with scripts/train_yolo.py or initialize with use_mock=True."
                 )
-            from ultralytics import YOLO
-
-            self.model = YOLO(str(weights_file))
+            self._load_best_backend(weights_file)
             self._resolve_model_class_mapping()
+
+    @staticmethod
+    def _is_apple_silicon() -> bool:
+        return platform.system() == "Darwin" and platform.machine() == "arm64"
+
+    @staticmethod
+    def _coreml_matches_imgsz(mlpackage_path: Path, expected_imgsz: int) -> bool:
+        spec_path = mlpackage_path / "Data" / "com.apple.CoreML" / "model.mlmodel"
+        if not spec_path.is_file():
+            return False
+        try:
+            from coremltools.models.utils import load_spec
+
+            spec = load_spec(str(spec_path))
+            img_type = spec.description.input[0].type.imageType
+            return int(img_type.width) == int(expected_imgsz) and int(img_type.height) == int(expected_imgsz)
+        except Exception:
+            return False
+
+    def _load_best_backend(self, weights_file: Path) -> None:
+        """Select fastest available runtime per OS (CoreML/ANE on macOS, TRT/CUDA/ONNX/PT elsewhere)."""
+        from ultralytics import YOLO
+
+        # 1. macOS Apple Silicon -> CoreML (.mlpackage, FP16) on Apple Neural Engine
+        if (
+            self._is_apple_silicon()
+            and config.YOLO_USE_COREML
+            and weights_file.suffix.lower() == ".pt"
+        ):
+            coreml_path = weights_file.with_suffix(".mlpackage")
+            try:
+                import coremltools  # noqa: F401
+
+                needs_export = (
+                    not coreml_path.exists()
+                    or not self._coreml_matches_imgsz(coreml_path, config.YOLO_IMGSZ)
+                )
+                if needs_export:
+                    print(
+                        f"Exporting {weights_file.name} to CoreML "
+                        f"(imgsz={config.YOLO_IMGSZ}, half=True) for Apple Neural Engine..."
+                    )
+                    pt_model = YOLO(str(weights_file))
+                    exported = pt_model.export(
+                        format="coreml",
+                        imgsz=config.YOLO_IMGSZ,
+                        half=True,
+                    )
+                    if exported:
+                        coreml_path = Path(str(exported))
+
+                if coreml_path.exists():
+                    self.model = YOLO(str(coreml_path), task="detect")
+                    self.backend = "coreml"
+                    # Trigger Apple Neural Engine JIT compilation during init so Frame 1 doesn't stutter
+                    dummy = np.zeros((config.YOLO_IMGSZ, config.YOLO_IMGSZ, 3), dtype=np.uint8)
+                    self.model.predict(dummy, imgsz=config.YOLO_IMGSZ, verbose=False)
+                    return
+            except Exception as exc:
+                print(f"CoreML unavailable ({exc}); falling back to PyTorch ({self.device}).")
+
+        # 2. Optional pre-exported cross-platform accelerators next to .pt
+        if weights_file.suffix.lower() == ".pt":
+            if self.device == "0":
+                engine_path = weights_file.with_suffix(".engine")
+                if engine_path.exists():
+                    self.model = YOLO(str(engine_path), task="detect")
+                    self.backend = "tensorrt"
+                    return
+            elif self.device == "cpu":
+                onnx_path = weights_file.with_suffix(".onnx")
+                if onnx_path.exists():
+                    self.model = YOLO(str(onnx_path), task="detect")
+                    self.backend = "onnx"
+                    return
+
+        # 3. Universal PyTorch fallback (.pt on CUDA, MPS, or CPU)
+        self.model = YOLO(str(weights_file))
+        self.backend = f"pytorch:{self.device}"
 
     @staticmethod
     def _select_device() -> str:
@@ -166,15 +247,16 @@ class ChessPieceDetector:
         return inter / (a1 + a2 - inter)
 
     def _predict_boxes(self, image: np.ndarray) -> list[tuple[tuple[float, float, float, float], int, float]]:
-        results = self.model.predict(
-            image,
-            conf=config.YOLO_CONF_THRESHOLD,
-            iou=config.YOLO_IOU_THRESHOLD,
-            imgsz=config.YOLO_IMGSZ,
-            agnostic_nms=config.YOLO_AGNOSTIC_NMS,
-            device=self.device,
-            verbose=False,
-        )[0]
+        predict_kwargs: dict[str, Any] = {
+            "conf": config.YOLO_CONF_THRESHOLD,
+            "iou": config.YOLO_IOU_THRESHOLD,
+            "imgsz": config.YOLO_IMGSZ,
+            "agnostic_nms": config.YOLO_AGNOSTIC_NMS,
+            "verbose": False,
+        }
+        if self.backend != "coreml":
+            predict_kwargs["device"] = self.device
+        results = self.model.predict(image, **predict_kwargs)[0]
         parsed: list[tuple[tuple[float, float, float, float], int, float]] = []
         boxes = results.boxes
         if boxes is None or len(boxes) == 0:
@@ -188,7 +270,46 @@ class ChessPieceDetector:
             )
         return parsed
 
-    def _run_raw_inference(self, raw_frame: np.ndarray) -> list[tuple[tuple[float, float, float, float], int, float]]:
+    @staticmethod
+    def _compute_roi_crop(
+        raw_frame: np.ndarray, homography: BoardHomography
+    ) -> Optional[tuple[int, int, int, int]]:
+        """Compute padded bounding box around calibrated board quad to boost YOLO piece resolution."""
+        if not config.YOLO_ROI_CROP or homography.src_points is None:
+            return None
+        fh, fw = raw_frame.shape[:2]
+        if fh <= 0 or fw <= 0:
+            return None
+        pts = np.asarray(homography.src_points, dtype=np.float32)
+        if pts.shape != (4, 2):
+            return None
+
+        min_x, max_x = float(pts[:, 0].min()), float(pts[:, 0].max())
+        min_y, max_y = float(pts[:, 1].min()), float(pts[:, 1].max())
+        bw = max_x - min_x
+        bh = max_y - min_y
+        if bw < 60.0 or bh < 60.0:
+            return None
+
+        # Extra top padding catches tall Rank-8 kings/queens protruding above the back edge
+        x0 = max(0, int(round(min_x - 0.15 * bw)))
+        y0 = max(0, int(round(min_y - 0.26 * bh)))
+        x1 = min(fw, int(round(max_x + 0.15 * bw)))
+        y1 = min(fh, int(round(max_y + 0.12 * bh)))
+        cw, ch = x1 - x0, y1 - y0
+        if cw < 120 or ch < 120:
+            return None
+        # Only crop when it meaningfully trims background area (< 85% of full frame)
+        if (cw * ch) >= 0.85 * (fw * fh):
+            return None
+        return x0, y0, x1, y1
+
+    def _run_raw_inference(
+        self,
+        raw_frame: np.ndarray,
+        expected_pieces: Optional[int] = None,
+        allow_dual_pass: bool = False,
+    ) -> list[tuple[tuple[float, float, float, float], int, float]]:
         """Return list of ((x1, y1, x2, y2), cls_id, conf) with optional dual-pass contrast recovery."""
         if self.use_mock:
             parsed = []
@@ -202,9 +323,18 @@ class ChessPieceDetector:
         infer_frame = self._preprocess_frame(raw_frame)
         parsed = self._predict_boxes(infer_frame)
 
+        if expected_pieces is not None:
+            adaptive_thresh = max(6, expected_pieces - 2)
+            min_pieces = (
+                adaptive_thresh
+                if allow_dual_pass
+                else min(config.YOLO_DUAL_PASS_MIN_PIECES, adaptive_thresh)
+            )
+        else:
+            min_pieces = config.YOLO_DUAL_PASS_MIN_PIECES
         # Dual-pass recovery: if white pieces blend into bright squares or black pieces hide in shadow,
         # run a highlight-compressed pass (or shadow-lift pass if black pieces are few) and merge
-        if config.YOLO_DUAL_PASS_CONTRAST and len(parsed) < config.YOLO_DUAL_PASS_MIN_PIECES:
+        if config.YOLO_DUAL_PASS_CONTRAST and len(parsed) < min_pieces:
             w_cnt = sum(
                 1 for _, cid, _ in parsed if (self.class_id_to_fen.get(cid) or "p").isupper()
             )
@@ -214,8 +344,17 @@ class ChessPieceDetector:
             alt_img = cv2.LUT(raw_frame, lut)
             extra = self._predict_boxes(alt_img)
             for box2, cid2, conf2 in extra:
-                if all(self._box_iou(box2, box1) < 0.40 for box1, _, _ in parsed):
+                overlaps = [
+                    (idx, self._box_iou(box2, box1), conf1)
+                    for idx, (box1, _, conf1) in enumerate(parsed)
+                    if self._box_iou(box2, box1) >= 0.40
+                ]
+                if not overlaps:
                     parsed.append((box2, cid2, conf2))
+                else:
+                    best_idx, _, best_conf1 = max(overlaps, key=lambda item: item[1])
+                    if conf2 > best_conf1 + 0.12:
+                        parsed[best_idx] = (box2, cid2, conf2)
 
         return parsed
 
@@ -258,7 +397,13 @@ class ChessPieceDetector:
             return f"{sq_name}/{'/'.join(neighbors)}"
         return sq_name
 
-    def detect_and_map(self, raw_frame: np.ndarray, homography: BoardHomography) -> dict[str, Any]:
+    def detect_and_map(
+        self,
+        raw_frame: np.ndarray,
+        homography: BoardHomography,
+        expected_pieces: Optional[int] = None,
+        allow_dual_pass: bool = False,
+    ) -> dict[str, Any]:
         """Detect chess pieces, project base anchors onto 8x8 grid, and flag physical anomalies."""
         board_grid: list[list[Optional[str]]] = [[None for _ in range(8)] for _ in range(8)]
         conf_grid: list[list[float]] = [[0.0 for _ in range(8)] for _ in range(8)]
@@ -268,7 +413,31 @@ class ChessPieceDetector:
         physical_anomalies: list[str] = []
         detections_list: list[dict[str, Any]] = []
 
-        raw_boxes = self._run_raw_inference(raw_frame)
+        if self.use_mock:
+            raw_boxes = self._run_raw_inference(
+                raw_frame, expected_pieces=expected_pieces, allow_dual_pass=allow_dual_pass
+            )
+        else:
+            roi = self._compute_roi_crop(raw_frame, homography)
+            if roi is not None:
+                rx0, ry0, rx1, ry1 = roi
+                cropped_boxes = self._run_raw_inference(
+                    raw_frame[ry0:ry1, rx0:rx1],
+                    expected_pieces=expected_pieces,
+                    allow_dual_pass=allow_dual_pass,
+                )
+                raw_boxes = [
+                    (
+                        (bx1 + rx0, by1 + ry0, bx2 + rx0, by2 + ry0),
+                        cid,
+                        conf,
+                    )
+                    for (bx1, by1, bx2, by2), cid, conf in cropped_boxes
+                ]
+            else:
+                raw_boxes = self._run_raw_inference(
+                    raw_frame, expected_pieces=expected_pieces, allow_dual_pass=allow_dual_pass
+                )
 
         for bbox, cls_id, conf in raw_boxes:
             fen_char = self.class_id_to_fen.get(cls_id)
@@ -307,6 +476,19 @@ class ChessPieceDetector:
                 )
 
             square_candidates[row][col].append((fen_char, conf))
+            # Also record soft neighbor candidates when base anchor falls close to a square border
+            edge_margin = float(getattr(config, "BORDER_CANDIDATE_MARGIN_PX", 18))
+            sq_sz = float(config.SQUARE_SIZE)
+            rem_x = x_prime % sq_sz
+            rem_y = y_prime % sq_sz
+            if dx_border < edge_margin:
+                n_col = col - 1 if rem_x < edge_margin else col + 1
+                if 0 <= n_col <= 7:
+                    square_candidates[row][n_col].append((fen_char, conf * 0.85))
+            if dy_border < edge_margin:
+                n_row = row - 1 if rem_y < edge_margin else row + 1
+                if 0 <= n_row <= 7:
+                    square_candidates[n_row][col].append((fen_char, conf * 0.85))
             if conf > conf_grid[row][col]:
                 board_grid[row][col] = fen_char
                 conf_grid[row][col] = conf
@@ -340,3 +522,98 @@ class ChessPieceDetector:
             "physical_anomalies": physical_anomalies,
             "raw_detections": detections_list,
         }
+
+
+class AsyncPieceDetector:
+    """Single-slot background YOLO worker decoupling UI/motion tracking from inference latency."""
+
+    def __init__(self, detector: ChessPieceDetector) -> None:
+        self.detector = detector
+        self._in_queue: queue.Queue[
+            Optional[tuple[np.ndarray, BoardHomography, int, Any, Optional[int], bool]]
+        ] = queue.Queue(maxsize=1)
+        self._result_lock = threading.Lock()
+        self._submit_lock = threading.Lock()
+        self._latest_result: Optional[tuple[dict[str, Any], int, Any]] = None
+        self._busy_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._worker_loop, daemon=True, name="AsyncYOLO")
+        self._thread.start()
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                job = self._in_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if job is None:
+                self._busy_event.clear()
+                break
+            frame, homography_snap, epoch, meta, expected_pieces, allow_dual_pass = job
+            try:
+                det_info = self.detector.detect_and_map(
+                    frame,
+                    homography_snap,
+                    expected_pieces=expected_pieces,
+                    allow_dual_pass=allow_dual_pass,
+                )
+                with self._result_lock:
+                    self._latest_result = (det_info, epoch, meta)
+            finally:
+                self._busy_event.clear()
+
+    def is_busy(self) -> bool:
+        """Return True while an inference job is queued or running."""
+        return self._busy_event.is_set() or not self._in_queue.empty()
+
+    def submit(
+        self,
+        raw_frame: np.ndarray,
+        homography: BoardHomography,
+        epoch: int,
+        meta: Any = None,
+        expected_pieces: Optional[int] = None,
+        allow_dual_pass: bool = False,
+    ) -> bool:
+        """Queue a snapshot for background detection if the worker slot is free."""
+        if self._stop_event.is_set():
+            return False
+        with self._submit_lock:
+            if self.is_busy():
+                return False
+            job = (
+                raw_frame.copy(),
+                homography.snapshot(),
+                epoch,
+                meta,
+                expected_pieces,
+                allow_dual_pass,
+            )
+            self._busy_event.set()
+            try:
+                self._in_queue.put_nowait(job)
+                return True
+            except queue.Full:
+                self._busy_event.clear()
+                return False
+
+    def poll(self) -> Optional[tuple[dict[str, Any], int, Any]]:
+        """Non-blocking retrieval of the latest completed (det_info, epoch, meta) result."""
+        with self._result_lock:
+            res = self._latest_result
+            self._latest_result = None
+            return res
+
+    def close(self) -> None:
+        """Stop the background worker cleanly."""
+        self._stop_event.set()
+        try:
+            while not self._in_queue.empty():
+                self._in_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self._in_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=2.0)

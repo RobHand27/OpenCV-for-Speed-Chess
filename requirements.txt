@@ -11,6 +11,7 @@ stockfish>=3.28.0
 # Pinned on macOS for Apple Silicon (macOS 14 Sonoma MPS compatibility; torch 2.6+ crashes on MPS)
 torch==2.5.1; sys_platform == "darwin"
 torchvision==0.20.1; sys_platform == "darwin"
+coremltools>=8.0; sys_platform == "darwin" and platform_machine == "arm64"
 torch>=2.5.1; sys_platform != "darwin"
 torchvision>=0.20.1; sys_platform != "darwin"
 

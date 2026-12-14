@@ -16,7 +16,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import config
 from modules.dashboard import DashboardUI
-from modules.detector import ChessPieceDetector, normalize_class_name_to_fen
+from modules.detector import AsyncPieceDetector, ChessPieceDetector, normalize_class_name_to_fen
 from modules.engine_wrapper import ChessEngineWrapper
 from modules.homography import BoardHomography
 from modules.motion_gate import MotionGate
@@ -383,6 +383,77 @@ class TestDetectorAndValidator(unittest.TestCase):
         self.assertIn("BOARD RESYNCED", resync_statuses)
         self.assertEqual(val3.board.board_fen(), b_real.board_fen())
 
+    def test_king_e1_f1_hallucination_and_reconcile(self) -> None:
+        # 1. Start after 1. e4 e5 2. Bc4 Nc6 (f1 is empty, White to move -> e1f1 would be legal!)
+        val = ChessStateValidator()
+        for mv in ("e2e4", "e7e5", "f1c4", "b8c6"):
+            val.board.push_uci(mv)
+        curr_grid = _board_to_grid(val.board)
+        for _ in range(config.CONSENSUS_BUFFER_SIZE):
+            st = val.update_state(curr_grid, [], is_stable=True)
+        self.assertEqual(st["status"], "VALID / READY")
+
+        # Simulate YOLO losing King on e1 (7,4) and hallucinating King on f1 (7,5)
+        hall_grid = [row[:] for row in curr_grid]
+        hall_grid[7][4] = None
+        hall_grid[7][5] = "K"
+        unchanged_map = [[False for _ in range(8)] for _ in range(8)]
+        occ_map = [[curr_grid[r][c] is not None for c in range(8)] for r in range(8)]
+        for _ in range(config.CONSENSUS_BUFFER_SIZE):
+            st_phantom = val.update_state(
+                hall_grid,
+                [],
+                is_stable=True,
+                visual_occupancy=occ_map,
+                grid_score=28.0,
+                square_changed=unchanged_map,
+            )
+        # Must NOT accept phantom e1f1 OR raise ILLEGAL MOVE; must keep King on e1!
+        self.assertEqual(st_phantom["status"], "VALID / READY")
+        self.assertEqual(val.board.board_fen(), val.grid_to_board_fen(curr_grid))
+        self.assertEqual(st_phantom["active_anomalies"], [])
+
+        # 2. Simulate Black-to-move with f1 occupied / b1='K', e1='B' confusion after occlusion
+        val2 = ChessStateValidator()
+        for mv in ("e2e4", "c7c6", "d2d4", "d7d5"):
+            val2.board.push_uci(mv)
+        val2.update_state([], [], is_stable=False)  # occlusion occurred
+
+        # Post-occlusion: f2f3 and d5xe4 genuinely happened, but YOLO swapped b1='K' and e1='B'
+        b_after = val2.board.copy()
+        for mv in ("f2f3", "d5e4"):
+            b_after.push_uci(mv)
+        noisy_resync = _board_to_grid(b_after)
+        noisy_resync[7][1] = "K"
+        noisy_resync[7][4] = "B"
+        occ_after = [[_board_to_grid(b_after)[r][c] is not None for c in range(8)] for r in range(8)]
+        statuses = [
+            val2.update_state(noisy_resync, [], is_stable=True, visual_occupancy=occ_after, grid_score=26.0)["status"]
+            for _ in range(config.CONSENSUS_BUFFER_SIZE + config.RESYNC_STABLE_FRAMES)
+        ]
+        # Must heal b1/e1 class confusion and catch the exact 2-ply legal sequence!
+        self.assertIn("MOVE ACCEPTED", statuses)
+        self.assertEqual(val2.board.board_fen(), b_after.board_fen())
+        self.assertEqual(val2.board.piece_at(chess.E1), chess.Piece(chess.KING, chess.WHITE))
+        self.assertEqual(val2.board.piece_at(chess.B1), chess.Piece(chess.KNIGHT, chess.WHITE))
+
+        # 3. 4-ply jump forcing BOARD RESYNCED with e1='B', d1='K' King shift must preserve Ke1
+        val2.update_state([], [], is_stable=False)
+        b_jump = b_after.copy()
+        for mv in ("g1h3", "e7e6", "f1d3", "f8c5"):
+            b_jump.push_uci(mv)
+        jump_obs = _board_to_grid(b_jump)
+        jump_obs[7][4] = "B"
+        jump_obs[7][3] = "K"
+        occ_jump = [[_board_to_grid(b_jump)[r][c] is not None for c in range(8)] for r in range(8)]
+        jump_statuses = [
+            val2.update_state(jump_obs, [], is_stable=True, visual_occupancy=occ_jump, grid_score=28.0)["status"]
+            for _ in range(config.CONSENSUS_BUFFER_SIZE + config.RESYNC_STABLE_FRAMES)
+        ]
+        self.assertIn("BOARD RESYNCED", jump_statuses)
+        self.assertEqual(val2.board.piece_at(chess.E1), chess.Piece(chess.KING, chess.WHITE))
+        self.assertEqual(val2.board.piece_at(chess.D1), chess.Piece(chess.QUEEN, chess.WHITE))
+
 
 class TestEngineAndDashboard(unittest.TestCase):
     def test_engine_and_dashboard_render(self) -> None:
@@ -429,6 +500,47 @@ class TestEngineAndDashboard(unittest.TestCase):
             engine_details=details,
         )
         self.assertEqual(canvas.shape, (720, 1280, 3))
+
+    def test_roi_crop_snapshot_and_async_detector(self) -> None:
+        import time
+
+        hom = BoardHomography(calibration_file="")
+        hom.set_manual_corners(
+            np.array([[200, 120], [520, 120], [520, 340], [200, 340]], dtype=np.float32),
+            save=False,
+        )
+        snap = hom.snapshot()
+        self.assertIsNotNone(snap.H)
+        np.testing.assert_allclose(snap.H, hom.H)
+
+        raw = np.zeros((360, 640, 3), dtype=np.uint8)
+        roi = ChessPieceDetector._compute_roi_crop(raw, snap)
+        self.assertIsNotNone(roi)
+        x0, y0, x1, y1 = roi  # type: ignore[misc]
+        self.assertLess(x0, 200)
+        self.assertLess(y0, 120)
+        self.assertGreater(x1, 520)
+        self.assertGreater(y1, 340)
+
+        det = ChessPieceDetector(use_mock=True)
+        det.set_mock_detections([{"bbox": (340.0, 200.0, 380.0, 240.0), "cls_id": 0, "conf": 0.9}])
+        worker = AsyncPieceDetector(det)
+        try:
+            self.assertTrue(worker.submit(raw, hom, epoch=3, meta="ok"))
+            res = None
+            deadline = time.perf_counter() + 2.0
+            while time.perf_counter() < deadline:
+                res = worker.poll()
+                if res is not None:
+                    break
+                time.sleep(0.005)
+            self.assertIsNotNone(res)
+            det_info, epoch, meta = res  # type: ignore[misc]
+            self.assertEqual(epoch, 3)
+            self.assertEqual(meta, "ok")
+            self.assertEqual(len(det_info["raw_detections"]), 1)
+        finally:
+            worker.close()
 
 
 if __name__ == "__main__":
